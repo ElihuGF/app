@@ -1,0 +1,8 @@
+{
+  "name": "Visión Asistida con IA",
+  "description": "Una aplicación de asistencia para personas con discapacidad visual que utiliza la cámara para describir el entorno y leer texto en voz alta, impulsada por la IA de Gemini.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
