@@ -6,22 +6,30 @@ export const useNativeSpeech = () => {
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
 
   useEffect(() => {
-    if ('speechSynthesis' in window) {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       setIsSupported(true);
     }
   }, []);
 
   const cancel = useCallback(() => {
-    if (isSupported && window.speechSynthesis.speaking) {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
-      // El evento onend se encargará de poner isSpeaking a false
     }
-  }, [isSupported]);
+    setIsSpeaking(false);
+    utteranceRef.current = null;
+  }, []);
 
   const speak = useCallback((text: string) => {
-    if (!isSupported || !text) return;
+    if (!text) return;
     
-    cancel();
+    // Check support directly to ensure we don't run if unsupported
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        return;
+    }
+
+    // Cancel any ongoing speech to avoid queuing multiple phrases
+    // This is often what triggers the 'canceled' error on the previous utterance
+    window.speechSynthesis.cancel();
 
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = 'es-ES';
@@ -36,19 +44,35 @@ export const useNativeSpeech = () => {
     };
     
     utterance.onerror = (event) => {
-      console.error('SpeechSynthesis Error', event);
+      // Filter out 'canceled' and 'interrupted' errors which occur during normal operation
+      // when we interrupt speech to say something new.
+      if (event.error === 'canceled' || event.error === 'interrupted') {
+        setIsSpeaking(false);
+        utteranceRef.current = null;
+        return;
+      }
+      
+      // 'not-allowed' usually means user interaction is required before playing audio (autoplay policy)
+      if (event.error === 'not-allowed') {
+        console.warn('SpeechSynthesis autoplay blocked (waiting for user interaction).');
+        setIsSpeaking(false);
+        utteranceRef.current = null;
+        return;
+      }
+
+      console.error(`SpeechSynthesis Error: ${event.error}`);
       setIsSpeaking(false);
       utteranceRef.current = null;
     };
 
     utteranceRef.current = utterance;
     window.speechSynthesis.speak(utterance);
-  }, [isSupported, cancel]);
+  }, []);
 
-  // Limpiar al desmontar el componente
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (window.speechSynthesis) {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };

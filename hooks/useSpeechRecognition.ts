@@ -88,8 +88,9 @@ export const useSpeechRecognition = (): SpeechRecognitionHook => {
     // Fix: Use the `SpeechRecognitionErrorEvent` type for the event parameter.
     recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
       if (event.error !== 'no-speech') {
-        console.error('Speech recognition error:', event.error);
-        setError(`Error de reconocimiento: ${event.error}`);
+        // Ignore benign errors or log them
+        if (event.error === 'aborted') return;
+        console.warn('Speech recognition warning:', event.error);
       }
     };
 
@@ -115,16 +116,26 @@ export const useSpeechRecognition = (): SpeechRecognitionHook => {
         setIsListening(true);
         setTranscript('');
         setError(null);
-      } catch(e) {
+      } catch(e: any) {
+          // Gracefully handle the "already started" error
+          if (e?.name === 'InvalidStateError' || e?.message?.includes('already started')) {
+              console.log("Speech recognition already active.");
+              setIsListening(true); // Ensure state stays in sync
+              return;
+          }
           console.error("Error starting recognition: ", e);
-          setError("No se pudo iniciar el reconocimiento. ¿Ya está activo?");
+          setError("No se pudo iniciar el reconocimiento. Intente recargar.");
       }
     }
   }, [isListening]);
 
   const stopListening = useCallback(() => {
     if (recognitionRef.current && isListening) {
-      recognitionRef.current.stop();
+      try {
+        recognitionRef.current.stop();
+      } catch (e) {
+          console.warn("Error stopping recognition:", e);
+      }
       setIsListening(false);
     }
   }, [isListening]);

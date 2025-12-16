@@ -21,11 +21,25 @@ export const useSpeechSynthesis = () => {
 
   const cancel = useCallback(() => {
     if (sourceNodeRef.current) {
-      sourceNodeRef.current.stop();
-      sourceNodeRef.current.disconnect();
+      try {
+          sourceNodeRef.current.stop();
+          sourceNodeRef.current.disconnect();
+      } catch (e) {
+          // Ignore errors if already stopped
+      }
       sourceNodeRef.current = null;
     }
     setIsSpeaking(false);
+  }, []);
+
+  const init = useCallback(async () => {
+    if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+      try {
+        await audioContextRef.current.resume();
+      } catch (e) {
+        console.error("AudioContext resume failed", e);
+      }
+    }
   }, []);
 
   const speak = useCallback(async (text: string) => {
@@ -35,6 +49,11 @@ export const useSpeechSynthesis = () => {
 
     setIsSpeaking(true);
     try {
+      // Ensure AudioContext is running
+      if (audioContextRef.current.state === 'suspended') {
+        await audioContextRef.current.resume();
+      }
+
       const base64Audio = await getTextToSpeech(text);
       if (!base64Audio || !audioContextRef.current) {
         setIsSpeaking(false);
@@ -67,5 +86,5 @@ export const useSpeechSynthesis = () => {
     }
   }, [isSupported, isSpeaking, cancel]);
 
-  return { speak, cancel, isSpeaking, isSupported };
+  return { speak, cancel, isSpeaking, isSupported, init };
 };

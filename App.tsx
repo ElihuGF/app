@@ -1,15 +1,15 @@
-
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { AppMode } from './types';
 import { getVisionAnalysis } from './services/geminiService';
 import { useSpeechRecognition } from './hooks/useSpeechRecognition';
-import { useNativeSpeech } from './hooks/useNativeSpeech'; // Switched to native speech for maximum speed
+import { useNativeSpeech } from './hooks/useNativeSpeech';
+import { useSpeechSynthesis } from './hooks/useSpeechSynthesis'; // Added AI Speech hook
 import { useNetworkStatus } from './hooks/useNetworkStatus';
-import { CameraIcon, TextIcon, RulerIcon, RepeatIcon, LoadingSpinner, MicrophoneIcon, MagnifyingGlassPlusIcon, DocumentIcon, HelpIcon, CloseIcon } from './components/icons';
+import { CameraIcon, TextIcon, RulerIcon, RepeatIcon, LoadingSpinner, MicrophoneIcon, MagnifyingGlassPlusIcon, DocumentIcon, HelpIcon, CloseIcon, DownloadIcon, KeyIcon, SparklesIcon, SpeakerIcon } from './components/icons';
 
 const App: React.FC = () => {
-    // State management
-    const [mode, setMode] = useState<AppMode>(AppMode.Distance);
+    // State management - Default to Auto Mode for automatic detection
+    const [mode, setMode] = useState<AppMode>(AppMode.Auto);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [lastSpokenText, setLastSpokenText] = useState<string>('');
@@ -17,6 +17,12 @@ const App: React.FC = () => {
     const [isCameraReady, setIsCameraReady] = useState(false);
     const [isDanger, setIsDanger] = useState<boolean>(false);
     const [showHelp, setShowHelp] = useState(false);
+    const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+    const [isStandalone, setIsStandalone] = useState(false);
+    const [isApiKeyMissing, setIsApiKeyMissing] = useState(false);
+    
+    // Track if welcome message was played to avoid loops
+    const welcomePlayedRef = useRef(false);
 
     // Refs for camera elements
     const videoRef = useRef<HTMLVideoElement>(null);
@@ -24,7 +30,18 @@ const App: React.FC = () => {
 
     // Hooks
     const isOnline = useNetworkStatus();
-    const { speak, cancel: cancelSpeech, isSpeaking } = useNativeSpeech(); // Using native speech for maximum speed
+    
+    // Dual Speech Systems: Native for UI (fast), AI for Content (high quality)
+    const { speak: speakNative, cancel: cancelNative, isSpeaking: isNativeSpeaking } = useNativeSpeech();
+    const { speak: speakAI, cancel: cancelAI, isSpeaking: isAISpeaking, isSupported: isAISupported, init: initAudio } = useSpeechSynthesis();
+
+    const cancelAllSpeech = useCallback(() => {
+        cancelNative();
+        cancelAI();
+    }, [cancelNative, cancelAI]);
+
+    const isSpeaking = isNativeSpeaking || isAISpeaking;
+
     const {
         isListening,
         transcript,
@@ -33,67 +50,201 @@ const App: React.FC = () => {
         isSupported: isSpeechRecognitionSupported,
     } = useSpeechRecognition();
 
+    // Check for Standalone Mode (AppsGeyser or PWA installed)
+    useEffect(() => {
+        const checkStandalone = () => {
+            const isStandaloneMode = window.matchMedia('(display-mode: standalone)').matches || 
+                                     (window.navigator as any).standalone === true;
+            setIsStandalone(isStandaloneMode);
+        };
+        
+        checkStandalone();
+        window.addEventListener('resize', checkStandalone); // Sometimes changes on orientation
+        return () => window.removeEventListener('resize', checkStandalone);
+    }, []);
+
+    // Check for API Key on load
+    useEffect(() => {
+        const checkKey = async () => {
+            if ((window as any).aistudio && (window as any).aistudio.hasSelectedApiKey) {
+                const hasKey = await (window as any).aistudio.hasSelectedApiKey();
+                if (!hasKey) {
+                   // Don't block immediately, but be ready to show error
+                }
+            }
+        };
+        checkKey();
+    }, []);
+
+    // PWA Install Prompt Logic
+    useEffect(() => {
+        const handleBeforeInstallPrompt = (e: any) => {
+            // Prevent the mini-infobar from appearing on mobile
+            e.preventDefault();
+            // Stash the event so it can be triggered later.
+            setDeferredPrompt(e);
+        };
+
+        window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+
+        return () => {
+            window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+        };
+    }, []);
+
+    const handleInstallClick = useCallback(async () => {
+        if (!deferredPrompt) return;
+        
+        // Show the install prompt
+        deferredPrompt.prompt();
+        
+        // Wait for the user to respond to the prompt
+        const { outcome } = await deferredPrompt.userChoice;
+        
+        if (outcome === 'accepted') {
+            setDeferredPrompt(null);
+            speakNative("Instalando aplicación.");
+        }
+    }, [deferredPrompt, speakNative]);
+
+    const handleApiKeySelect = useCallback(async () => {
+        if ((window as any).aistudio && (window as any).aistudio.openSelectKey) {
+            try {
+                await (window as any).aistudio.openSelectKey();
+                setError(null);
+                setIsApiKeyMissing(false);
+                speakNative("Llave API seleccionada. Intente analizar de nuevo.");
+            } catch (e) {
+                console.error("Error selecting key", e);
+            }
+        }
+    }, [speakNative]);
+
     // Camera setup
     const setupCamera = useCallback(async () => {
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        setError(null); 
+        
+        // Security check
+        if (!window.isSecureContext && window.location.hostname !== 'localhost') {
+            setError("Se requiere conexión segura (HTTPS) para usar la cámara.");
+            return;
+        }
+
+        // Cleanup existing stream
+        if (videoRef.current && videoRef.current.srcObject) {
+             const oldStream = videoRef.current.srcObject as MediaStream;
+             oldStream.getTracks().forEach(track => track.stop());
+             videoRef.current.srcObject = null;
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+             const errorMessage = "Tu navegador no soporta el acceso a la cámara.";
+             setError(errorMessage);
+             speakNative(errorMessage);
+             return;
+        }
+
+        try {
+            let stream: MediaStream | null = null;
+            
+            // Cascading fallback strategy
             try {
-                const stream = await navigator.mediaDevices.getUserMedia({
+                // 1. Try environment camera (ideal)
+                stream = await navigator.mediaDevices.getUserMedia({
                     video: { facingMode: 'environment' }
                 });
-                if (videoRef.current) {
-                    videoRef.current.srcObject = stream;
-                    videoRef.current.onloadedmetadata = () => {
-                        setIsCameraReady(true);
-                    };
+            } catch (envError) {
+                console.warn("Environment camera failed, trying generic.", envError);
+                try {
+                    // 2. Try generic video (works on laptops/webcams)
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: true
+                    });
+                } catch (genError) {
+                    console.warn("Generic camera failed, trying low res.", genError);
+                    // 3. Try low resolution (works on old/constrained devices)
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: { width: 320, height: 240 }
+                    });
                 }
-            } catch (err: any) {
-                console.error("Error accessing camera:", err);
-                let errorMessage = "Ocurrió un error al acceder a la cámara.";
-
-                if (err.name) {
-                    switch (err.name) {
-                        case 'NotAllowedError':
-                        case 'PermissionDeniedError': // Obsolete, but for safety
-                            errorMessage = "Permiso para la cámara denegado. Por favor, habilita el acceso en la configuración de tu navegador.";
-                            break;
-                        case 'NotFoundError':
-                        case 'DevicesNotFoundError': // Obsolete, but for safety
-                            errorMessage = "No se encontró una cámara compatible. Asegúrate de que tu dispositivo tenga una cámara trasera.";
-                            break;
-                        case 'NotReadableError':
-                        case 'TrackStartError':
-                            errorMessage = "La cámara ya está en uso por otra aplicación.";
-                            break;
-                        case 'OverconstrainedError':
-                        case 'ConstraintNotSatisfiedError':
-                             errorMessage = "No se pudo usar la cámara trasera. Puede que tu dispositivo no la tenga o no cumpla los requisitos.";
-                             break;
-                        default:
-                            errorMessage = `No se pudo acceder a la cámara (${err.name}). Revisa los permisos.`;
-                            break;
-                    }
-                }
-                
-                setError(errorMessage);
-                speak(errorMessage);
             }
-        } else {
-            const errorMessage = "Tu navegador no soporta el acceso a la cámara.";
-            setError(errorMessage);
-            speak(errorMessage);
-        }
-    }, [speak]);
 
+            if (stream && videoRef.current) {
+                videoRef.current.srcObject = stream;
+                
+                // Important: handle play promise to catch autoplay blockers
+                videoRef.current.play().then(() => {
+                    setIsCameraReady(true);
+                }).catch(e => {
+                    console.warn("Autoplay blocked, waiting for user interaction", e);
+                    // We don't set error here, we let the UI show the "Tap to start" overlay
+                    // which will call setupCamera again (triggered by user)
+                });
+            } else {
+                throw new Error("No se pudo iniciar ningún stream de video.");
+            }
+
+        } catch (err: any) {
+            console.warn("Camera access fatal error:", err);
+            
+            let errorMessage = "Ocurrió un error al acceder a la cámara.";
+            const errName = err.name || '';
+            const errString = String(err).toLowerCase();
+
+            if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errString.includes('permission')) {
+                 errorMessage = "Permiso denegado. Toca la pantalla para activar la cámara.";
+            } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+                errorMessage = "No se encontró cámara.";
+            } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+                errorMessage = "La cámara está en uso por otra app.";
+            }
+
+            setError(errorMessage);
+            speakNative(errorMessage);
+        }
+    }, [speakNative]);
+
+    // Initial setup on mount
     useEffect(() => {
         setupCamera();
+        
+        return () => {
+            if (videoRef.current && videoRef.current.srcObject) {
+                const stream = videoRef.current.srcObject as MediaStream;
+                stream.getTracks().forEach(track => track.stop());
+            }
+        };
     }, [setupCamera]);
+    
+    // Auto-start listening on mount with welcome message (Once)
+    useEffect(() => {
+        if (isSpeechRecognitionSupported && !welcomePlayedRef.current) {
+             startListening();
+             speakNative("La aplicación está activada.");
+             welcomePlayedRef.current = true;
+        } else if (isSpeechRecognitionSupported && !isListening && welcomePlayedRef.current) {
+             startListening();
+        }
+    }, [isSpeechRecognitionSupported, isListening, startListening, speakNative]);
+
 
     // Image capture and analysis
     const captureAndAnalyze = useCallback(async () => {
-        if (isLoading || isSpeaking || !isCameraReady || showHelp) return;
+        // If camera is not ready, clicking acts as a "Start Camera" action
+        if (!isCameraReady) {
+            setupCamera();
+            return;
+        }
 
-        cancelSpeech();
+        if (isLoading || showHelp) return;
+
+        // Initialize AudioContext immediately on interaction to prevent Autoplay blocks
+        initAudio();
+
+        cancelAllSpeech();
+        speakNative("Analizando..."); // Use native for instant feedback
         setError(null);
+        setIsApiKeyMissing(false);
         setIsLoading(true);
         setIsDanger(false);
 
@@ -101,7 +252,6 @@ const App: React.FC = () => {
             const video = videoRef.current;
             const canvas = canvasRef.current;
             
-            // --- Optimization: Resize image before sending to API ---
             const MAX_DIMENSION = 720;
             const { videoWidth, videoHeight } = video;
             let newWidth = videoWidth;
@@ -123,13 +273,12 @@ const App: React.FC = () => {
 
             if (context) {
                 context.drawImage(video, 0, 0, newWidth, newHeight);
-                // Compress JPEG for smaller file size
                 const base64ImageData = canvas.toDataURL('image/jpeg', 0.9).split(',')[1];
                 
                 if (!isOnline) {
                     const errorMessage = "Sin conexión a internet.";
                     setError(errorMessage);
-                    speak(errorMessage);
+                    speakNative(errorMessage);
                     setIsLoading(false);
                     return;
                 }
@@ -141,20 +290,33 @@ const App: React.FC = () => {
                     if (result.danger && result.danger.trim() !== '') {
                         setIsDanger(true);
                     }
-                    speak(result.spokenResponse);
-                } catch (err) {
+                    
+                    // Stop the "Analizando..." message before starting the result speech
+                    cancelNative();
+
+                    // Use AI voice for the main content if supported and online
+                    if (isAISupported && isOnline) {
+                        speakAI(result.spokenResponse);
+                    } else {
+                        speakNative(result.spokenResponse);
+                    }
+                    
+                } catch (err: any) {
                     const errorMessage = err instanceof Error ? err.message : "Ocurrió un error desconocido.";
-                    setError(errorMessage);
-                    speak(errorMessage);
+                    
+                    if (errorMessage.includes("403") || errorMessage.includes("API Key")) {
+                        setIsApiKeyMissing(true);
+                        setError("Permiso denegado. Selecciona una API Key.");
+                        speakNative("Error de permiso. Por favor, selecciona una llave A P I válida.");
+                    } else {
+                        setError(errorMessage);
+                        speakNative(errorMessage);
+                    }
                 }
             }
-        } else {
-            const errorMessage = "La cámara no está lista.";
-            setError(errorMessage);
-            speak(errorMessage);
         }
         setIsLoading(false);
-    }, [isLoading, isSpeaking, cancelSpeech, mode, isOnline, speak, isCameraReady, showHelp]);
+    }, [isLoading, cancelAllSpeech, mode, isOnline, speakNative, speakAI, isCameraReady, showHelp, setupCamera, isAISupported, initAudio, cancelNative]);
     
     // Voice command handling
     useEffect(() => {
@@ -171,27 +333,36 @@ const App: React.FC = () => {
             }
 
             if (command.includes('analizar') || command.includes('foto') || command.includes('capturar')) {
-                captureAndAnalyze();
+                if (isCameraReady) captureAndAnalyze();
+            } else if (command.includes('automático') || command.includes('auto')) {
+                setMode(AppMode.Auto);
+                speakNative("Modo automático inteligente activado.");
             } else if (command.includes('distancia')) {
                 setMode(AppMode.Distance);
-                speak("Modo distancia activado.");
+                speakNative("Modo distancia activado.");
             } else if (command.includes('texto')) {
                 setMode(AppMode.Text);
-                speak("Modo texto activado.");
+                speakNative("Modo texto activado.");
             } else if (command.includes('documento') || command.includes('leer documento')) {
                 setMode(AppMode.Document);
-                speak("Modo documento activado.");
+                speakNative("Modo documento activado.");
             } else if (command.includes('precisión') || command.includes('detalle')) {
                 setMode(AppMode.HighPrecision);
-                speak("Modo de alta precisión activado.");
+                speakNative("Modo de alta precisión activado.");
             } else if (command.includes('repetir')) {
                 if(lastSpokenText) {
-                    speak(lastSpokenText);
+                    // Try to repeat with AI voice for consistency if online
+                    cancelNative();
+                    if (isAISupported && isOnline) {
+                         speakAI(lastSpokenText);
+                    } else {
+                         speakNative(lastSpokenText);
+                    }
                 } else {
-                    speak("No hay nada que repetir.");
+                    speakNative("No hay nada que repetir.");
                 }
             } else if (command.includes('parar') || command.includes('detener')) {
-                cancelSpeech();
+                cancelAllSpeech();
             }
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -202,44 +373,39 @@ const App: React.FC = () => {
         let newMode: AppMode;
         let newModeText: string;
 
-        if (mode === AppMode.Distance) {
+        if (mode === AppMode.Auto) {
+            newMode = AppMode.Distance;
+            newModeText = 'distancia';
+        } else if (mode === AppMode.Distance) {
             newMode = AppMode.Text;
             newModeText = 'texto';
         } else if (mode === AppMode.Text) {
+            newMode = AppMode.Text;
+            newModeText = 'texto';
+        } else if (mode === AppMode.Document) {
             newMode = AppMode.Document;
             newModeText = 'documento';
-        } else if (mode === AppMode.Document) {
-            newMode = AppMode.HighPrecision;
-            newModeText = 'alta precisión';
         } else { // HighPrecision
-            newMode = AppMode.Distance;
-            newModeText = 'distancia';
+            newMode = AppMode.Auto;
+            newModeText = 'Automático Inteligente';
         }
         setMode(newMode);
-        speak(`Modo ${newModeText} activado.`);
+        speakNative(`Modo ${newModeText} activado.`);
     };
 
     const toggleHelp = () => {
         const nextState = !showHelp;
         setShowHelp(nextState);
         if (nextState) {
-            speak("Ayuda abierta. Pulse el botón de leer para escuchar las instrucciones.");
+            speakNative("Ayuda abierta. Pulse el botón de escuchar instrucciones para oírlas.");
         } else {
-            speak("Ayuda cerrada.");
+            speakNative("Ayuda cerrada.");
         }
     };
 
     const readHelpInstructions = () => {
-        const instructions = `
-            Bienvenido a Visión Asistida. Esta aplicación tiene 4 modos.
-            Modo Distancia: Detecta objetos, estima distancias y avisa de peligros.
-            Modo Texto: Lee textos cortos como carteles o etiquetas.
-            Modo Documento: Escanea y resume documentos como cartas o facturas.
-            Modo Precisión: Describe detalladamente todo el entorno.
-            
-            Puede usar comandos de voz diciendo: Analizar, Distancia, Texto, Documento, o Ayuda.
-        `;
-        speak(instructions);
+        const textToRead = "Documentación de ayuda. Instalación: Esta aplicación funciona sin internet, pero requiere conexión para el análisis de inteligencia artificial. En Android o P C, pulse el botón de descarga en la esquina superior derecha o seleccione Instalar aplicación en el menú. En iPhone, pulse Compartir y seleccione Añadir a pantalla de inicio. Modos de Uso: 1, Automático: La IA decide si leer texto o describir el entorno. 2, Distancia: Detecta el objeto principal, estima la distancia y alerta de peligros. 3, Texto: Lee carteles y señales. 4, Documento: Identifica y lee cartas o facturas. Comandos de Voz: Diga Analizar para tomar una foto. Diga Modo Automático o Modo Distancia para cambiar.";
+        speakNative(textToRead);
     };
 
     const handleKeyPress = (event: React.KeyboardEvent<HTMLElement>) => {
@@ -251,10 +417,11 @@ const App: React.FC = () => {
 
     const getModeLabel = () => {
         switch(mode) {
+            case AppMode.Auto: return 'Auto';
             case AppMode.Distance: return 'Distancia';
             case AppMode.Text: return 'Texto';
-            case AppMode.Document: return 'Documento';
-            case AppMode.HighPrecision: return 'Precisión';
+            case AppMode.Document: return 'Doc';
+            case AppMode.HighPrecision: return 'Detalle';
             default: return '';
         }
     }
@@ -301,9 +468,53 @@ const App: React.FC = () => {
                     background-color: rgba(255, 255, 255, 0.7);
                 }
                 .overlay { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.7); display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 10; pointer-events: none; }
+                
+                .speaking-indicator {
+                    position: absolute;
+                    bottom: 25%;
+                    left: 50%;
+                    transform: translateX(-50%);
+                    background: rgba(0, 0, 0, 0.7);
+                    color: white;
+                    padding: 10px 20px;
+                    border-radius: 20px;
+                    display: flex;
+                    align-items: center;
+                    gap: 10px;
+                    z-index: 25;
+                    font-weight: 500;
+                    animation: pulse-opacity 1.5s infinite ease-in-out;
+                    box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+                }
+                @keyframes pulse-opacity { 0% { opacity: 0.8; transform: translateX(-50%) scale(1); } 50% { opacity: 1; transform: translateX(-50%) scale(1.05); } 100% { opacity: 0.8; transform: translateX(-50%) scale(1); } }
+
+                .action-overlay {
+                    position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+                    background: rgba(0,0,0,0.8);
+                    display: flex; flex-direction: column; justify-content: center; align-items: center;
+                    z-index: 15;
+                    cursor: pointer;
+                }
+                .big-start-button {
+                    background: var(--accent-color);
+                    color: white;
+                    border: none;
+                    padding: 20px 40px;
+                    border-radius: 50px;
+                    font-size: 1.5rem;
+                    font-weight: bold;
+                    display: flex;
+                    align-items: center;
+                    gap: 15px;
+                    box-shadow: 0 4px 15px rgba(74, 144, 226, 0.4);
+                    animation: pulse 2s infinite;
+                }
+                @keyframes pulse { 0% { transform: scale(1); } 50% { transform: scale(1.05); } 100% { transform: scale(1); } }
+
                 .loading-spinner { animation: spin 1s linear infinite; width: 48px; height: 48px; }
                 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-                .error-banner { position: absolute; top: 20px; left: 20px; right: 20px; background: var(--error-color); color: white; padding: 1rem; border-radius: 8px; text-align: center; z-index: 20; }
+                .error-banner { position: absolute; top: 20px; left: 20px; right: 20px; background: var(--error-color); color: white; padding: 1rem; border-radius: 8px; text-align: center; z-index: 20; display: flex; flex-direction: column; gap: 10px; align-items: center; }
+                .error-button { background: white; color: var(--error-color); border: none; padding: 8px 16px; border-radius: 4px; font-weight: bold; cursor: pointer; pointer-events: auto; }
                 .controls { display: flex; justify-content: space-around; align-items: center; padding: 1.5rem; background-color: var(--secondary-bg); flex-shrink: 0; }
                 .control-button { background: none; border: none; color: var(--icon-color); cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 0.5rem; font-size: 0.8rem; padding: 0.5rem; border-radius: 8px; transition: background-color 0.2s; }
                 .control-button:hover:not(:disabled) { background-color: rgba(255,255,255,0.1); }
@@ -314,7 +525,10 @@ const App: React.FC = () => {
                 .control-button.listening { color: var(--accent-color); }
                 .secondary-controls { display: flex; flex-direction: column; gap: 1rem; }
                 
-                .help-toggle { position: absolute; top: 20px; right: 20px; z-index: 30; background: rgba(0,0,0,0.5); border-radius: 50%; padding: 10px; border: none; color: white; cursor: pointer; }
+                .top-buttons { position: absolute; top: 20px; right: 20px; z-index: 30; display: flex; gap: 10px; }
+                .icon-btn { background: rgba(0,0,0,0.5); border-radius: 50%; padding: 10px; border: none; color: white; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+                .icon-btn:active { background: rgba(0,0,0,0.8); }
+
                 .help-modal { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: var(--primary-bg); z-index: 40; padding: 20px; box-sizing: border-box; overflow-y: auto; display: flex; flex-direction: column; }
                 .help-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
                 .help-content { flex: 1; line-height: 1.6; font-size: 1.1rem; }
@@ -325,9 +539,19 @@ const App: React.FC = () => {
                 .action-btn:active { background: #333; }
             `}</style>
             
-            <button className="help-toggle" onClick={toggleHelp} aria-label="Abrir ayuda">
-                <HelpIcon className="icon" />
-            </button>
+            <div className="top-buttons">
+                <button className="icon-btn" onClick={handleApiKeySelect} aria-label="Configurar API Key">
+                    <KeyIcon className="icon" style={{width: 24, height: 24}} />
+                </button>
+                {deferredPrompt && !isStandalone && (
+                    <button className="icon-btn" onClick={handleInstallClick} aria-label="Instalar aplicación">
+                        <DownloadIcon className="icon" style={{width: 24, height: 24}} />
+                    </button>
+                )}
+                <button className="icon-btn" onClick={toggleHelp} aria-label="Abrir ayuda">
+                    <HelpIcon className="icon" style={{width: 24, height: 24}} />
+                </button>
+            </div>
 
             {showHelp && (
                 <div className="help-modal" role="dialog" aria-label="Ayuda y documentación">
@@ -339,23 +563,22 @@ const App: React.FC = () => {
                     </div>
                     <div className="help-content">
                         <div className="help-section">
-                            <h3>Modos de Uso</h3>
-                            <p><strong>1. Distancia:</strong> Detecta el objeto principal, estima la distancia en metros y alerta de peligros inmediatos.</p>
-                            <p><strong>2. Texto:</strong> Lee carteles, señales y textos cortos visibles en la cámara.</p>
-                            <p><strong>3. Documento:</strong> Optimizado para cartas y facturas. Identifica el tipo de documento y lee su contenido ordenadamente.</p>
-                            <p><strong>4. Precisión:</strong> Describe detalladamente el entorno, colores y ubicación de objetos.</p>
+                            <h3>Instalación</h3>
+                            <p>Esta aplicación funciona sin internet, pero requiere conexión para el análisis de IA.</p>
+                            <p><strong>Android / Chrome PC:</strong> Pulse el botón de descarga en la esquina superior derecha o seleccione "Instalar aplicación" en el menú del navegador.</p>
+                            <p><strong>iPhone (iOS):</strong> Pulse el botón "Compartir" de Safari y seleccione "Añadir a pantalla de inicio".</p>
                         </div>
                         <div className="help-section">
-                            <h3>Comandos de Voz</h3>
-                            <p>Diga: <em>"Analizar"</em> para tomar una foto.</p>
-                            <p>Diga: <em>"Modo [Nombre del modo]"</em> para cambiar.</p>
-                            <p>Diga: <em>"Ayuda"</em> para abrir esta pantalla.</p>
+                            <h3>Modos de Uso</h3>
+                            <p><strong>1. Automático (Recomendado):</strong> La IA decide si leer texto o describir el entorno automáticamente.</p>
+                            <p><strong>2. Distancia:</strong> Detecta el objeto principal, estima la distancia en metros y alerta de peligros inmediatos.</p>
+                            <p><strong>3. Texto:</strong> Lee carteles y señales. 4, Documento: Identifica y lee cartas o facturas.</p>
                         </div>
                     </div>
                     <div className="help-actions">
                          <button className="action-btn" onClick={readHelpInstructions}>
-                            <MicrophoneIcon className="icon" style={{width: 20, height: 20}} />
-                            Leer Instrucciones
+                            <SpeakerIcon className="icon" style={{width: 20, height: 20}} />
+                            Escuchar Instrucciones
                          </button>
                          <button className="action-btn" onClick={toggleHelp}>
                             Cerrar
@@ -372,8 +595,15 @@ const App: React.FC = () => {
                 aria-label="Tocar para analizar la escena"
                 tabIndex={isCameraReady && !isLoading && !showHelp ? 0 : -1}
             >
-                <video ref={videoRef} autoPlay playsInline className="camera-video" />
-                <div className="focus-reticle" aria-hidden="true"></div>
+                <video 
+                    ref={videoRef} 
+                    autoPlay 
+                    playsInline 
+                    muted 
+                    className="camera-video" 
+                />
+                
+                {isCameraReady && <div className="focus-reticle" aria-hidden="true"></div>}
                 <canvas ref={canvasRef} style={{ display: 'none' }} />
                 
                 {isLoading && (
@@ -382,18 +612,42 @@ const App: React.FC = () => {
                         <p>Analizando...</p>
                     </div>
                 )}
+                
+                {/* Visual indicator when AI is speaking the result */}
+                {isAISpeaking && !isLoading && (
+                    <div className="speaking-indicator">
+                        <SpeakerIcon className="icon" />
+                        <span>Reproduciendo...</span>
+                    </div>
+                )}
 
-                {!isCameraReady && !error && (
-                    <div className="overlay">
-                        <p>Iniciando cámara...</p>
+                {/* Main Action Overlay for Camera Activation - Only show if camera is NOT ready */}
+                {!isCameraReady && !isLoading && !showHelp && (
+                    <div className="action-overlay" onClick={setupCamera}>
+                        <button className="big-start-button">
+                            <CameraIcon className="icon" />
+                            {error ? "REINTENTAR CÁMARA" : "ACTIVAR CÁMARA"}
+                        </button>
+                        {error && <p style={{marginTop: 15, padding: '0 20px', textAlign: 'center'}}>{error}</p>}
                     </div>
                 )}
                 
-                {error && <div className="error-banner">{error}</div>}
+                {/* Fallback error banner for API/Network errors */}
+                {error && isCameraReady && (
+                    <div className="error-banner">
+                        <span>{error}</span>
+                        {isApiKeyMissing && (
+                            <button className="error-button" onClick={handleApiKeySelect}>
+                                Seleccionar Llave
+                            </button>
+                        )}
+                    </div>
+                )}
             </main>
 
             <footer className="controls">
                 <button onClick={toggleMode} disabled={isLoading || showHelp} className="control-button">
+                    {mode === AppMode.Auto && <SparklesIcon className="icon" />}
                     {mode === AppMode.Distance && <RulerIcon className="icon" />}
                     {mode === AppMode.Text && <TextIcon className="icon" />}
                     {mode === AppMode.Document && <DocumentIcon className="icon" />}
@@ -407,7 +661,17 @@ const App: React.FC = () => {
                 </button>
 
                 <div className="secondary-controls">
-                     <button onClick={() => lastSpokenText && speak(lastSpokenText)} disabled={isLoading || isSpeaking || !lastSpokenText || showHelp} className="control-button small">
+                     <button onClick={() => {
+                         // Repeat logic
+                         if (lastSpokenText) {
+                             cancelNative();
+                             if (isAISupported && isOnline) {
+                                 speakAI(lastSpokenText);
+                             } else {
+                                 speakNative(lastSpokenText);
+                             }
+                         }
+                     }} disabled={isLoading || isSpeaking || !lastSpokenText || showHelp} className="control-button small">
                         <RepeatIcon className="icon" />
                     </button>
                     <button onClick={isListening ? stopListening : startListening} disabled={!isSpeechRecognitionSupported || isLoading || showHelp} className={`control-button small ${isListening ? 'listening' : ''}`}>

@@ -2,21 +2,6 @@
 import { GoogleGenAI, Modality, Type } from "@google/genai";
 import { AppMode } from '../types';
 
-// Optimization: Create a single, shared AI instance to avoid re-initialization on every call.
-const getAi = (() => {
-    let ai: GoogleGenAI | null = null;
-    return () => {
-        if (!process.env.API_KEY) {
-            throw new Error("API_KEY environment variable not set");
-        }
-        if (!ai) {
-            ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-        }
-        return ai;
-    };
-})();
-
-
 export interface AnalysisResult {
   spokenResponse: string;
   distance?: number;
@@ -24,7 +9,12 @@ export interface AnalysisResult {
 }
 
 export const getVisionAnalysis = async (base64ImageData: string, mode: AppMode): Promise<AnalysisResult> => {
-  const ai = getAi();
+  if (!process.env.API_KEY) {
+    throw new Error("API_KEY environment variable not set");
+  }
+
+  // Always create a new instance to ensure the latest API key is used
+  const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
   
   const imagePart = {
     inlineData: {
@@ -34,9 +24,75 @@ export const getVisionAnalysis = async (base64ImageData: string, mode: AppMode):
   };
 
   try {
-    if (mode === AppMode.Distance) {
+    if (mode === AppMode.Auto) {
+        // AUTO MODE: Smart detection of context
         const textPart = {
-            text: "Eres un asistente para una persona con discapacidad visual. Analiza esta imagen y proporciona información vital de forma concisa. Describe el sujeto principal, menciona cualquier peligro inmediato, estima la distancia en metros, y transcribe cualquier texto legible que encuentres. Responde únicamente con el formato JSON solicitado.",
+            text: "Actúa como los ojos de una persona invidente. Analiza la imagen y genera una descripción útil, segura y natural.\n\n" +
+                  "Responde ESTRICTAMENTE con este esquema JSON:\n" +
+                  "1. `category`: 'SCENE' (entorno), 'TEXT' (carteles/letreros), o 'DOCUMENT' (papeles con mucho texto).\n" +
+                  "2. `conversationalResponse`: Una frase amable y natural en ESPAÑOL para decirle al usuario. Integra qué es, la distancia aproximada y si hay peligros. Ejemplo: 'Veo una silla vacía a dos metros', 'Hay un cartel que dice Salida', 'Cuidado, hay escaleras bajando justo enfrente'.\n" +
+                  "3. `distance`: Número estimado en metros (solo si aplica).\n" +
+                  "4. `danger`: Breve alerta de peligro si lo hay (o null)."
+        };
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: { parts: [imagePart, textPart] },
+            config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                        category: {
+                            type: Type.STRING,
+                            enum: ["SCENE", "TEXT", "DOCUMENT"],
+                            description: "Categoría principal de la imagen."
+                        },
+                        conversationalResponse: {
+                            type: Type.STRING,
+                            description: "La frase exacta que dirá la IA al usuario. Debe ser natural, descriptiva y mencionar distancias o peligros de forma fluida."
+                        },
+                        distance: {
+                            type: Type.NUMBER,
+                            description: "Distancia estimada en metros al objeto principal."
+                        },
+                        danger: {
+                            type: Type.STRING,
+                            description: "Alerta de peligro corta (ej: 'Suelo mojado', 'Escalones')."
+                        }
+                    },
+                    required: ["category", "conversationalResponse"]
+                }
+            }
+        });
+
+        try {
+            const resultJson = JSON.parse(response.text);
+            
+            // Fallback safety if conversationalResponse is empty
+            let finalSpeech = resultJson.conversationalResponse;
+            if (!finalSpeech) {
+                finalSpeech = "No pude entender la escena claramente.";
+            }
+
+            return {
+                spokenResponse: finalSpeech,
+                distance: resultJson.distance,
+                danger: resultJson.danger
+            };
+
+        } catch (e) {
+            console.error("Error parsing Auto JSON", e);
+            return { spokenResponse: "No pude analizar la imagen automáticamente." };
+        }
+
+    } else if (mode === AppMode.Distance) {
+        const textPart = {
+            text: "Actúa como un asistente de movilidad para ciegos. Analiza la imagen enfocándote en la profundidad y los obstáculos.\n" +
+                  "Responde en JSON:\n" +
+                  "1. `conversationalResponse`: Frase directa sobre qué hay enfrente, a qué distancia y si es seguro avanzar. Ejemplo: 'Camino libre, hay una puerta abierta a tres metros'.\n" +
+                  "2. `distance`: Metros numéricos.\n" +
+                  "3. `danger`: Alerta de seguridad.",
         };
         const response = await ai.models.generateContent({
             model: 'gemini-2.5-flash',
@@ -46,59 +102,32 @@ export const getVisionAnalysis = async (base64ImageData: string, mode: AppMode):
                 responseSchema: {
                     type: Type.OBJECT,
                     properties: {
-                        description: {
+                        conversationalResponse: {
                             type: Type.STRING,
-                            description: "La descripción concisa de la escena o sujeto principal."
+                            description: "Descripción de movilidad enfocada en distancia y seguridad."
                         },
                         distance: {
                             type: Type.NUMBER,
-                            description: "La distancia estimada en metros al objeto principal."
+                            description: "La distancia estimada en metros."
                         },
                         danger: {
                             type: Type.STRING,
-                            description: "Una descripción concisa del peligro más inmediato. Si no hay peligro, este campo debe ser una cadena vacía."
-                        },
-                        readText: {
-                            type: Type.STRING,
-                            description: "El texto transcrito de la imagen. Si no hay texto, este campo debe ser una cadena vacía."
+                            description: "Peligro inmediato."
                         }
                     },
-                    required: ["description", "distance", "danger", "readText"]
+                    required: ["conversationalResponse", "distance"]
                 }
             }
         });
         
         try {
             const resultJson = JSON.parse(response.text);
-            const spokenParts: string[] = [];
-    
-            // 1. Danger first, if present
-            if (resultJson.danger && resultJson.danger.trim() !== "") {
-                spokenParts.push(`¡Atención! ${resultJson.danger}.`);
-            }
-    
-            // 2. Main description with distance
-            let mainDescription = resultJson.description;
-            if (resultJson.distance != null) {
-                const distanceStr = Number(resultJson.distance).toFixed(1);
-                mainDescription += ` a unos ${distanceStr} metros`;
-            }
-            spokenParts.push(mainDescription + '.');
-            
-            // 3. Read text, if present
-            if (resultJson.readText && resultJson.readText.trim() !== "") {
-                spokenParts.push(`El texto dice: "${resultJson.readText}".`);
-            }
-    
-            const spokenResponse = spokenParts.join(' ').trim();
-            
             return {
-                spokenResponse: spokenResponse,
+                spokenResponse: resultJson.conversationalResponse || "Objeto detectado.",
                 distance: resultJson.distance,
                 danger: resultJson.danger,
             };
         } catch(e) {
-            // Si el JSON falla, devuelve la respuesta de texto plano
             console.error("Error parsing JSON response from Gemini:", e);
             return { spokenResponse: response.text };
         }
@@ -106,11 +135,11 @@ export const getVisionAnalysis = async (base64ImageData: string, mode: AppMode):
     } else { // Handle Text, Document and HighPrecision modes
         let promptText = '';
         if (mode === AppMode.Text) {
-            promptText = "Lee todo el texto visible en esta imagen, en orden. Si no hay texto, di 'No se encontró texto'.";
+            promptText = "Lee el texto visible en la imagen. Si es poco texto, léelo directamente. Si no hay texto, dilo. Responde solo con el texto a leer, sin explicaciones extra.";
         } else if (mode === AppMode.Document) {
-            promptText = "Analiza esta imagen como un documento escaneado. Primero identifica qué tipo de documento es (por ejemplo: carta, factura, menú, formulario, etc.) y resume brevemente su propósito. Luego, lee el contenido principal de forma clara, estructurada y en orden lógico para una persona con discapacidad visual. Omite detalles irrelevantes como pies de página estándar o códigos si no son vitales.";
+            promptText = "Este es un documento. Identifica qué es (factura, carta, menú) y lee la información más relevante de forma estructurada y clara para alguien que solo está escuchando. Ignora encabezados irrelevantes.";
         } else if (mode === AppMode.HighPrecision) {
-            promptText = "Eres un asistente para una persona con discapacidad visual. Describe la escena en esta imagen con el mayor detalle posible. Incluye colores, texturas, la disposición de los objetos, la iluminación y cualquier elemento que pueda ser de interés para entender completamente el entorno. Sé descriptivo y exhaustivo.";
+            promptText = "Describe esta escena con gran detalle para una persona invidente. Menciona colores, iluminación, ambiente, ubicación de las cosas y detalles sutiles. Usa un lenguaje descriptivo y rico.";
         }
 
         const textPart = { text: promptText };
@@ -120,14 +149,22 @@ export const getVisionAnalysis = async (base64ImageData: string, mode: AppMode):
         });
         return { spokenResponse: response.text };
     }
-  } catch (error) {
+  } catch (error: any) {
     console.error("Error calling Gemini API:", error);
+    if (error.status === 403 || (error.message && error.message.includes("403"))) {
+         throw new Error("Error 403: Permiso denegado. Verifica tu API Key.");
+    }
     throw new Error("La IA no pudo procesar la imagen.");
   }
 };
 
 export const getTextToSpeech = async (text: string): Promise<string | null> => {
-  const ai = getAi();
+  if (!process.env.API_KEY) {
+     console.error("API_KEY not set for TTS");
+     return null;
+  }
+  // Always create new instance
+  const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
 
   try {
     const response = await ai.models.generateContent({
